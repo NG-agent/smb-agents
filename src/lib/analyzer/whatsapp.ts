@@ -1,10 +1,10 @@
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
-  fetchMessageHistory,
   type WASocket,
   type WAMessage as BaileysMessage,
-  type proto,
+  type Chat,
+  type Contact,
 } from "@whiskeysockets/baileys";
 import { EventEmitter } from "events";
 import pino from "pino";
@@ -30,7 +30,7 @@ export interface WAChat {
 }
 
 export interface ConnectionState {
-  status: "connecting" | "qr" | "ready" | "closed" | "error";
+  status: "connecting" | "qr" | "ready" | "syncing" | "closed" | "error";
   qrCode?: string;
   error?: string;
 }
@@ -42,6 +42,13 @@ export class WhatsAppConnector extends EventEmitter {
   private sessionId: string;
   private state: ConnectionState = { status: "connecting" };
 
+  // Collected data from history sync events
+  private chats = new Map<string, WAChat>();
+  private contacts = new Map<string, Contact>();
+  private messages: WAMessage[] = [];
+  private syncProgress = 0;
+  private syncDone = false;
+
   constructor(sessionId: string) {
     super();
     this.sessionId = sessionId;
@@ -51,12 +58,20 @@ export class WhatsAppConnector extends EventEmitter {
     return this.state;
   }
 
+  getCollectedData() {
+    return {
+      chats: Array.from(this.chats.values()),
+      messages: [...this.messages],
+      syncProgress: this.syncProgress,
+      syncDone: this.syncDone,
+    };
+  }
+
   async initialize(): Promise<void> {
     const authDir = path.join(AUTH_DIR, this.sessionId);
     await fs.mkdir(authDir, { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-
     const logger = pino({ level: "silent" });
 
     this.socket = makeWASocket({
@@ -64,10 +79,12 @@ export class WhatsAppConnector extends EventEmitter {
       logger,
       printQRInTerminal: false,
       browser: ["SMB Agents", "Chrome", "1.0.0"],
+      syncFullHistory: true,
     });
 
     this.socket.ev.on("creds.update", saveCreds);
 
+    // ── Connection events ──
     this.socket.ev.on("connection.update", (update) => {
       const { connection, lastDisconnect, qr } = update;
 
@@ -77,8 +94,16 @@ export class WhatsAppConnector extends EventEmitter {
       }
 
       if (connection === "open") {
-        this.state = { status: "ready" };
-        this.emit("ready");
+        this.state = { status: "syncing" };
+        this.emit("connected");
+        // Start a timer — if no history arrives in 60s, consider sync done
+        setTimeout(() => {
+          if (!this.syncDone) {
+            this.syncDone = true;
+            this.state = { status: "ready" };
+            this.emit("ready");
+          }
+        }, 60000);
       }
 
       if (connection === "close") {
@@ -87,145 +112,185 @@ export class WhatsAppConnector extends EventEmitter {
           this.state = { status: "closed", error: "Logged out" };
           this.emit("logged_out");
         } else {
-          // Reconnect on other disconnects
           this.state = { status: "connecting" };
           this.initialize();
         }
       }
     });
-  }
 
-  /**
-   * Get all chats (contacts/groups)
-   */
-  async getChats(): Promise<WAChat[]> {
-    if (!this.socket || this.state.status !== "ready") {
-      throw new Error("Not connected");
-    }
+    // ── History sync — this is how Baileys delivers messages ──
+    this.socket.ev.on("messaging-history.set", (data) => {
+      const { chats, contacts, messages, progress } = data;
 
-    const store = this.socket.store;
-    // Baileys doesn't have a built-in store by default,
-    // we use the contacts + messages approach
-    const chats: WAChat[] = [];
-
-    // Get all conversations from the socket
-    const conversations = await this.socket.groupFetchAllParticipating();
-    const groupIds = new Set(Object.keys(conversations));
-
-    // Get contacts
-    const contacts = this.socket.store?.contacts || {};
-
-    for (const [jid, contact] of Object.entries(contacts)) {
-      if (jid === "status@broadcast") continue;
-      chats.push({
-        id: jid,
-        name: contact.name || contact.notify || jid.split("@")[0],
-        isGroup: groupIds.has(jid),
-        messageCount: 0,
-      });
-    }
-
-    return chats;
-  }
-
-  /**
-   * Fetch message history for a specific chat
-   */
-  async fetchMessages(chatId: string, limit = 500): Promise<WAMessage[]> {
-    if (!this.socket || this.state.status !== "ready") {
-      throw new Error("Not connected");
-    }
-
-    const messages: WAMessage[] = [];
-    let cursor: { before: proto.IMessageKey } | undefined;
-    let fetched = 0;
-
-    while (fetched < limit) {
-      const batch = await this.socket.fetchMessageHistory(
-        50, // fetch 50 at a time
-        cursor
-          ? { before: cursor.before }
-          : { oldestMsgKey: { remoteJid: chatId } },
-        chatId
-      );
-
-      if (!batch || batch.length === 0) break;
-
-      for (const msg of batch) {
-        const parsed = this.parseMessage(msg, chatId);
-        if (parsed) {
-          messages.push(parsed);
-          fetched++;
+      // Store chats
+      if (chats) {
+        for (const chat of chats) {
+          const jid = chat.id;
+          const isGroup = jid.endsWith("@g.us");
+          this.chats.set(jid, {
+            id: jid,
+            name: chat.name || chat.id?.split("@")[0] || "Unknown",
+            isGroup,
+            messageCount: 0,
+          });
         }
       }
 
-      // Set cursor for next batch
-      const lastMsg = batch[batch.length - 1];
-      if (lastMsg?.key) {
-        cursor = { before: lastMsg.key };
-      } else {
-        break;
+      // Store contacts
+      if (contacts) {
+        for (const contact of contacts) {
+          if (contact.id) {
+            this.contacts.set(contact.id, contact);
+          }
+        }
       }
 
-      if (batch.length < 50) break; // no more messages
-    }
+      // Parse and store messages
+      if (messages) {
+        for (const msg of messages) {
+          const parsed = this.parseMessage(msg);
+          if (parsed) {
+            this.messages.push(parsed);
+            // Update chat message count
+            const chat = this.chats.get(parsed.chatId);
+            if (chat) {
+              chat.messageCount++;
+            }
+          }
+        }
+      }
 
-    return messages.sort((a, b) => a.timestamp - b.timestamp);
+      // Track sync progress
+      if (progress !== undefined && progress !== null) {
+        this.syncProgress = progress;
+      }
+
+      this.emit("progress", {
+        phase: "syncing",
+        totalMessages: this.messages.length,
+        totalChats: this.chats.size,
+        syncProgress: this.syncProgress,
+      });
+
+      // Check if sync is complete
+      if (progress === 100 || data.isLatest) {
+        this.syncDone = true;
+        this.state = { status: "ready" };
+        // Resolve chat names from contacts
+        this.resolveNames();
+        this.emit("ready");
+      }
+    });
+
+    // ── Real-time messages (after initial sync) ──
+    this.socket.ev.on("messages.upsert", (data) => {
+      if (!this.syncDone) return; // skip during initial sync
+      for (const msg of data.messages) {
+        const parsed = this.parseMessage(msg);
+        if (parsed) {
+          this.messages.push(parsed);
+          const chat = this.chats.get(parsed.chatId);
+          if (chat) chat.messageCount++;
+        }
+      }
+    });
+
+    // ── Contact updates ──
+    this.socket.ev.on("contacts.upsert", (contacts) => {
+      for (const contact of contacts) {
+        if (contact.id) {
+          this.contacts.set(contact.id, contact);
+        }
+      }
+    });
+
+    // ── Chat updates ──
+    this.socket.ev.on("chats.upsert", (chats) => {
+      for (const chat of chats) {
+        const jid = chat.id;
+        const existing = this.chats.get(jid);
+        if (existing) {
+          existing.name = chat.name || existing.name;
+        } else {
+          this.chats.set(jid, {
+            id: jid,
+            name: chat.name || jid.split("@")[0],
+            isGroup: jid.endsWith("@g.us"),
+            messageCount: 0,
+          });
+        }
+      }
+    });
   }
 
   /**
-   * Fetch messages from all 1-on-1 chats (skip groups)
+   * Resolve chat names from contacts
    */
-  async fetchAllMessages(
-    daysBack = 90,
-    messagesPerChat = 500
-  ): Promise<{ chats: WAChat[]; messages: WAMessage[] }> {
-    const chats = await this.getChats();
-    const allMessages: WAMessage[] = [];
-    const cutoff = Math.floor(Date.now() / 1000) - daysBack * 86400;
-
-    const directChats = chats.filter((c) => !c.isGroup);
-
-    this.emit("progress", {
-      phase: "fetching",
-      total: directChats.length,
-      current: 0,
-    });
-
-    for (let i = 0; i < directChats.length; i++) {
-      const chat = directChats[i];
-      try {
-        const msgs = await this.fetchMessages(chat.id, messagesPerChat);
-        const recent = msgs.filter((m) => m.timestamp >= cutoff);
-        allMessages.push(...recent);
-        chat.messageCount = recent.length;
-
-        this.emit("progress", {
-          phase: "fetching",
-          total: directChats.length,
-          current: i + 1,
-          chatName: chat.name,
-          messagesFound: recent.length,
-        });
-      } catch {
-        // skip chats that fail
+  private resolveNames() {
+    for (const [jid, chat] of this.chats) {
+      const contact = this.contacts.get(jid);
+      if (contact) {
+        chat.name =
+          contact.name || (contact as any).notify || chat.name;
       }
     }
-
-    return {
-      chats: directChats.filter((c) => c.messageCount > 0),
-      messages: allMessages,
-    };
+    // Also update message chatNames
+    for (const msg of this.messages) {
+      const chat = this.chats.get(msg.chatId);
+      if (chat) {
+        msg.chatName = chat.name;
+      }
+    }
   }
 
-  private parseMessage(
-    msg: BaileysMessage,
-    chatId: string
-  ): WAMessage | null {
+  /**
+   * Get messages filtered by criteria
+   */
+  getMessages(options: {
+    daysBack?: number;
+    excludeGroups?: boolean;
+  } = {}): { chats: WAChat[]; messages: WAMessage[] } {
+    const { daysBack = 90, excludeGroups = true } = options;
+    const cutoff = Math.floor(Date.now() / 1000) - daysBack * 86400;
+
+    let filtered = this.messages.filter((m) => m.timestamp >= cutoff);
+
+    if (excludeGroups) {
+      const groupIds = new Set(
+        Array.from(this.chats.values())
+          .filter((c) => c.isGroup)
+          .map((c) => c.id)
+      );
+      filtered = filtered.filter((m) => !groupIds.has(m.chatId));
+    }
+
+    // Recalculate chat message counts
+    const chatCounts = new Map<string, number>();
+    for (const msg of filtered) {
+      chatCounts.set(msg.chatId, (chatCounts.get(msg.chatId) || 0) + 1);
+    }
+
+    const chats = Array.from(this.chats.values())
+      .filter((c) => chatCounts.has(c.id))
+      .map((c) => ({ ...c, messageCount: chatCounts.get(c.id) || 0 }))
+      .sort((a, b) => b.messageCount - a.messageCount);
+
+    return { chats, messages: filtered };
+  }
+
+  /**
+   * Get messages for a specific chat
+   */
+  getChatMessages(chatId: string): WAMessage[] {
+    return this.messages
+      .filter((m) => m.chatId === chatId)
+      .sort((a, b) => a.timestamp - b.timestamp);
+  }
+
+  private parseMessage(msg: BaileysMessage): WAMessage | null {
     const content = msg.message;
     if (!content) return null;
 
-    // Extract text from various message types
     let body = "";
     if (content.conversation) {
       body = content.conversation;
@@ -238,22 +303,22 @@ export class WhatsAppConnector extends EventEmitter {
     } else if (content.documentMessage?.title) {
       body = `[Document] ${content.documentMessage.title}`;
     } else {
-      return null; // skip non-text messages
+      return null;
     }
 
     if (!body.trim()) return null;
 
-    const chatName =
-      msg.pushName || chatId.split("@")[0];
+    const chatId = msg.key.remoteJid || "";
+    if (!chatId || chatId === "status@broadcast") return null;
 
     return {
       id: msg.key.id || "",
       chatId,
-      chatName,
+      chatName: msg.pushName || chatId.split("@")[0],
       from: msg.key.remoteJid || chatId,
       fromMe: msg.key.fromMe || false,
       body,
-      timestamp: msg.messageTimestamp as number || 0,
+      timestamp: (msg.messageTimestamp as number) || 0,
       type: "chat",
     };
   }
@@ -265,9 +330,6 @@ export class WhatsAppConnector extends EventEmitter {
     }
   }
 
-  /**
-   * Delete stored session
-   */
   async clearSession(): Promise<void> {
     const authDir = path.join(AUTH_DIR, this.sessionId);
     await fs.rm(authDir, { recursive: true, force: true });

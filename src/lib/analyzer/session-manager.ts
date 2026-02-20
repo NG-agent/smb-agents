@@ -1,4 +1,4 @@
-import { WhatsAppConnector, type ConnectionState, type WAMessage } from "./whatsapp";
+import { WhatsAppConnector, type ConnectionState, type WAMessage, type WAChat } from "./whatsapp";
 import {
   analyzeConversations,
   analyzeConversationsComparison,
@@ -20,13 +20,14 @@ export interface AnalysisSessionState {
 }
 
 export interface ProgressState {
-  phase: "idle" | "connecting" | "fetching" | "analyzing" | "done" | "error";
+  phase: "idle" | "connecting" | "syncing" | "fetching" | "analyzing" | "done" | "error";
   total?: number;
   current?: number;
   chatName?: string;
   messagesFound?: number;
   totalMessages?: number;
   totalChats?: number;
+  syncProgress?: number;
   currentModel?: string;
   modelsTotal?: number;
   modelsDone?: number;
@@ -56,9 +57,20 @@ class SessionManager {
       session.connection = { status: "qr", qrCode: qr };
     });
 
+    connector.on("connected", () => {
+      session.connection = { status: "syncing" };
+      session.progress = { phase: "syncing", syncProgress: 0 };
+    });
+
     connector.on("ready", () => {
       session.connection = { status: "ready" };
-      session.progress = { phase: "idle" };
+      const data = connector.getCollectedData();
+      session.progress = {
+        phase: "idle",
+        totalMessages: data.messages.length,
+        totalChats: data.chats.length,
+        syncProgress: 100,
+      };
     });
 
     connector.on("logged_out", () => {
@@ -79,6 +91,34 @@ class SessionManager {
   }
 
   /**
+   * Get chat list with message counts
+   */
+  getChats(id: string, options: { excludeGroups?: boolean; daysBack?: number } = {}): WAChat[] {
+    const session = this.sessions.get(id);
+    if (!session) return [];
+    const { chats } = session.connector.getMessages(options);
+    return chats;
+  }
+
+  /**
+   * Get messages for a specific chat
+   */
+  getChatMessages(id: string, chatId: string): WAMessage[] {
+    const session = this.sessions.get(id);
+    if (!session) return [];
+    return session.connector.getChatMessages(chatId);
+  }
+
+  /**
+   * Get all collected data stats
+   */
+  getSyncStats(id: string) {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    return session.connector.getCollectedData();
+  }
+
+  /**
    * Single-model analysis
    */
   async analyze(
@@ -88,14 +128,17 @@ class SessionManager {
     const session = this.sessions.get(id);
     if (!session) throw new Error("Session not found");
     if (session.connection.status !== "ready") {
-      throw new Error("WhatsApp not connected");
+      throw new Error("WhatsApp not connected or still syncing");
     }
 
     const { daysBack = 90, model = "google/gemini-2.0-flash-001" } = options;
 
     try {
-      session.progress = { phase: "fetching", current: 0, total: 0, mode: "single" };
-      const { chats, messages } = await session.connector.fetchAllMessages(daysBack);
+      // Get already-synced messages (no need to fetch — they came via history sync)
+      const { chats, messages } = session.connector.getMessages({
+        daysBack,
+        excludeGroups: true,
+      });
 
       session.progress = {
         phase: "analyzing",
@@ -108,7 +151,7 @@ class SessionManager {
       if (messages.length === 0) {
         session.result = { qaPairs: [], processes: [], businessProfile: {} };
         session.stats = { model, totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0, totalLatencyMs: 0, batchCount: 0 };
-        session.progress = { phase: "done", totalMessages: 0, totalChats: 0, mode: "single" };
+        session.progress = { phase: "done", totalMessages: 0, totalChats: chats.length, mode: "single" };
         return;
       }
 
@@ -121,7 +164,6 @@ class SessionManager {
             phase: "analyzing",
             current: batch,
             total,
-            currentModel: model,
           };
         }
       );
@@ -142,7 +184,7 @@ class SessionManager {
   }
 
   /**
-   * Multi-model comparison analysis
+   * Multi-model comparison
    */
   async analyzeCompare(
     id: string,
@@ -151,21 +193,19 @@ class SessionManager {
     const session = this.sessions.get(id);
     if (!session) throw new Error("Session not found");
     if (session.connection.status !== "ready") {
-      throw new Error("WhatsApp not connected");
+      throw new Error("WhatsApp not connected or still syncing");
     }
 
     const {
       daysBack = 90,
-      models = [
-        "google/gemini-2.0-flash-001",
-        "anthropic/claude-3.5-haiku",
-        "openai/gpt-4o-mini",
-      ],
+      models = ["google/gemini-2.0-flash-001", "anthropic/claude-3.5-haiku", "openai/gpt-4o-mini"],
     } = options;
 
     try {
-      session.progress = { phase: "fetching", current: 0, total: 0, mode: "compare" };
-      const { chats, messages } = await session.connector.fetchAllMessages(daysBack);
+      const { chats, messages } = session.connector.getMessages({
+        daysBack,
+        excludeGroups: true,
+      });
 
       session.progress = {
         phase: "analyzing",
@@ -182,7 +222,7 @@ class SessionManager {
           result: { qaPairs: [], processes: [], businessProfile: {} },
           stats: { model: m, totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0, totalLatencyMs: 0, batchCount: 0 },
         }));
-        session.progress = { phase: "done", totalMessages: 0, totalChats: 0, mode: "compare" };
+        session.progress = { phase: "done", totalMessages: 0, totalChats: chats.length, mode: "compare" };
         return;
       }
 
@@ -190,18 +230,12 @@ class SessionManager {
         messages,
         models,
         (model, batch, total) => {
-          session.progress = {
-            ...session.progress,
-            currentModel: model,
-            current: batch,
-            total,
-          };
+          session.progress = { ...session.progress, currentModel: model, current: batch, total };
         }
       );
 
       session.comparison = comparison;
-      // Use the cheapest successful result as default
-      const cheapest = comparison.sort((a, b) => a.stats.totalCost - b.stats.totalCost)[0];
+      const cheapest = [...comparison].sort((a, b) => a.stats.totalCost - b.stats.totalCost)[0];
       if (cheapest) {
         session.result = cheapest.result;
         session.stats = cheapest.stats;
