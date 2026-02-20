@@ -1,41 +1,36 @@
 import { NextResponse } from "next/server";
-import { analyzeConversations } from "@/lib/analyzer";
-import type { WhatsAppConnector } from "@/lib/analyzer";
+import { sessionManager } from "@/lib/analyzer/session-manager";
 
-// TODO: Share session store properly (Redis in production)
-// For now, this is a placeholder — real implementation needs shared state
+/**
+ * POST /api/analyzer/analyze
+ * Start the analysis pipeline (fetch messages + AI extraction)
+ */
 export async function POST(request: Request) {
-  const { sessionId, daysBack = 90 } = await request.json();
+  const { sessionId, daysBack = 90, model = "gpt-4o" } = await request.json();
 
   if (!sessionId) {
+    return NextResponse.json({ error: "sessionId required" }, { status: 400 });
+  }
+
+  const session = sessionManager.get(sessionId);
+  if (!session) {
+    return NextResponse.json({ error: "Session not found" }, { status: 404 });
+  }
+
+  if (session.connection.status !== "ready") {
     return NextResponse.json(
-      { error: "sessionId required" },
+      { error: "WhatsApp not connected yet" },
       { status: 400 }
     );
   }
 
-  // In production: look up the WA connector from shared store
-  // For now, return mock flow description
-  try {
-    // Step 1: Fetch messages from WhatsApp
-    // const connector = sessions.get(sessionId);
-    // const { chats, messages } = await connector.fetchAllMessages(daysBack);
+  // Start analysis in background (non-blocking)
+  sessionManager.analyze(sessionId, { daysBack, model }).catch((err) => {
+    console.error(`Analysis failed for ${sessionId}:`, err);
+  });
 
-    // Step 2: Run AI analysis
-    // const result = await analyzeConversations(messages);
-
-    // Step 3: Store results in DB
-    // await prisma.analysisSession.update(...)
-
-    return NextResponse.json({
-      status: "analyzing",
-      message:
-        "Analysis started. Poll /api/analyzer/status for progress.",
-    });
-  } catch (error) {
-    return NextResponse.json(
-      { error: "Analysis failed", details: String(error) },
-      { status: 500 }
-    );
-  }
+  return NextResponse.json({
+    status: "started",
+    message: "Analysis pipeline started. Poll /api/analyzer/status for progress.",
+  });
 }
