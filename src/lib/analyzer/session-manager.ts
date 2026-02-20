@@ -1,5 +1,11 @@
-import { WhatsAppConnector, type ConnectionState, type WAChat, type WAMessage } from "./whatsapp";
-import { analyzeConversations, type AnalysisResult } from "./extractor";
+import { WhatsAppConnector, type ConnectionState, type WAMessage } from "./whatsapp";
+import {
+  analyzeConversations,
+  analyzeConversationsComparison,
+  type AnalysisResult,
+  type AnalysisRunStats,
+  type ComparisonResult,
+} from "./extractor";
 
 export interface AnalysisSessionState {
   id: string;
@@ -7,6 +13,8 @@ export interface AnalysisSessionState {
   connection: ConnectionState;
   progress: ProgressState;
   result: AnalysisResult | null;
+  stats: AnalysisRunStats | null;
+  comparison: ComparisonResult[] | null;
   error: string | null;
   createdAt: number;
 }
@@ -19,14 +27,15 @@ export interface ProgressState {
   messagesFound?: number;
   totalMessages?: number;
   totalChats?: number;
+  currentModel?: string;
+  modelsTotal?: number;
+  modelsDone?: number;
+  mode?: "single" | "compare";
 }
 
 class SessionManager {
   private sessions = new Map<string, AnalysisSessionState>();
 
-  /**
-   * Create a new WhatsApp analysis session
-   */
   async create(): Promise<string> {
     const id = `as_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -37,11 +46,12 @@ class SessionManager {
       connection: { status: "connecting" },
       progress: { phase: "connecting" },
       result: null,
+      stats: null,
+      comparison: null,
       error: null,
       createdAt: Date.now(),
     };
 
-    // Wire up events
     connector.on("qr", (qr: string) => {
       session.connection = { status: "qr", qrCode: qr };
     });
@@ -60,22 +70,16 @@ class SessionManager {
     });
 
     this.sessions.set(id, session);
-
-    // Start connection
     await connector.initialize();
-
     return id;
   }
 
-  /**
-   * Get session state
-   */
   get(id: string): AnalysisSessionState | undefined {
     return this.sessions.get(id);
   }
 
   /**
-   * Start the full analysis pipeline
+   * Single-model analysis
    */
   async analyze(
     id: string,
@@ -87,40 +91,48 @@ class SessionManager {
       throw new Error("WhatsApp not connected");
     }
 
-    const { daysBack = 90, model = "gpt-4o" } = options;
+    const { daysBack = 90, model = "google/gemini-2.0-flash-001" } = options;
 
     try {
-      // Phase 1: Fetch messages
-      session.progress = { phase: "fetching", current: 0, total: 0 };
-      const { chats, messages } = await session.connector.fetchAllMessages(
-        daysBack
-      );
+      session.progress = { phase: "fetching", current: 0, total: 0, mode: "single" };
+      const { chats, messages } = await session.connector.fetchAllMessages(daysBack);
 
       session.progress = {
         phase: "analyzing",
         totalMessages: messages.length,
         totalChats: chats.length,
+        currentModel: model,
+        mode: "single",
       };
 
       if (messages.length === 0) {
-        session.progress = { phase: "done", totalMessages: 0, totalChats: 0 };
-        session.result = {
-          qaPairs: [],
-          processes: [],
-          businessProfile: {},
-        };
+        session.result = { qaPairs: [], processes: [], businessProfile: {} };
+        session.stats = { model, totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0, totalLatencyMs: 0, batchCount: 0 };
+        session.progress = { phase: "done", totalMessages: 0, totalChats: 0, mode: "single" };
         return;
       }
 
-      // Phase 2: AI Analysis
-      const result = await analyzeConversations(messages, model);
+      const { result, stats } = await analyzeConversations(
+        messages,
+        model,
+        (batch, total) => {
+          session.progress = {
+            ...session.progress,
+            phase: "analyzing",
+            current: batch,
+            total,
+            currentModel: model,
+          };
+        }
+      );
 
-      // Phase 3: Done
       session.result = result;
+      session.stats = stats;
       session.progress = {
         phase: "done",
         totalMessages: messages.length,
         totalChats: chats.length,
+        mode: "single",
       };
     } catch (err) {
       session.error = err instanceof Error ? err.message : String(err);
@@ -130,8 +142,86 @@ class SessionManager {
   }
 
   /**
-   * Destroy a session and clean up
+   * Multi-model comparison analysis
    */
+  async analyzeCompare(
+    id: string,
+    options: { daysBack?: number; models?: string[] } = {}
+  ): Promise<void> {
+    const session = this.sessions.get(id);
+    if (!session) throw new Error("Session not found");
+    if (session.connection.status !== "ready") {
+      throw new Error("WhatsApp not connected");
+    }
+
+    const {
+      daysBack = 90,
+      models = [
+        "google/gemini-2.0-flash-001",
+        "anthropic/claude-3.5-haiku",
+        "openai/gpt-4o-mini",
+      ],
+    } = options;
+
+    try {
+      session.progress = { phase: "fetching", current: 0, total: 0, mode: "compare" };
+      const { chats, messages } = await session.connector.fetchAllMessages(daysBack);
+
+      session.progress = {
+        phase: "analyzing",
+        totalMessages: messages.length,
+        totalChats: chats.length,
+        modelsTotal: models.length,
+        modelsDone: 0,
+        mode: "compare",
+      };
+
+      if (messages.length === 0) {
+        session.comparison = models.map((m) => ({
+          model: m,
+          result: { qaPairs: [], processes: [], businessProfile: {} },
+          stats: { model: m, totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0, totalLatencyMs: 0, batchCount: 0 },
+        }));
+        session.progress = { phase: "done", totalMessages: 0, totalChats: 0, mode: "compare" };
+        return;
+      }
+
+      const comparison = await analyzeConversationsComparison(
+        messages,
+        models,
+        (model, batch, total) => {
+          session.progress = {
+            ...session.progress,
+            currentModel: model,
+            current: batch,
+            total,
+          };
+        }
+      );
+
+      session.comparison = comparison;
+      // Use the cheapest successful result as default
+      const cheapest = comparison.sort((a, b) => a.stats.totalCost - b.stats.totalCost)[0];
+      if (cheapest) {
+        session.result = cheapest.result;
+        session.stats = cheapest.stats;
+      }
+
+      session.progress = {
+        phase: "done",
+        totalMessages: messages.length,
+        totalChats: chats.length,
+        modelsTotal: models.length,
+        modelsDone: models.length,
+        mode: "compare",
+      };
+    } catch (err) {
+      session.error = err instanceof Error ? err.message : String(err);
+      session.progress = { phase: "error" };
+      throw err;
+    }
+  }
+
   async destroy(id: string): Promise<void> {
     const session = this.sessions.get(id);
     if (session) {
@@ -140,9 +230,6 @@ class SessionManager {
     }
   }
 
-  /**
-   * List active sessions
-   */
   list(): { id: string; status: string; createdAt: number }[] {
     return Array.from(this.sessions.values()).map((s) => ({
       id: s.id,
@@ -152,5 +239,4 @@ class SessionManager {
   }
 }
 
-// Singleton
 export const sessionManager = new SessionManager();

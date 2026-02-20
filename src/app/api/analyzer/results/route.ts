@@ -3,7 +3,7 @@ import { sessionManager } from "@/lib/analyzer/session-manager";
 
 /**
  * GET /api/analyzer/results?sessionId=xxx
- * Get the full analysis results
+ * Get full analysis results (single or comparison)
  */
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -18,7 +18,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Session not found" }, { status: 404 });
   }
 
-  if (!session.result) {
+  if (!session.result && !session.comparison) {
     return NextResponse.json(
       { error: "Analysis not complete", progress: session.progress },
       { status: 202 }
@@ -27,12 +27,15 @@ export async function GET(request: Request) {
 
   return NextResponse.json({
     sessionId: session.id,
+    mode: session.comparison ? "compare" : "single",
     result: session.result,
-    stats: {
-      totalChats: session.progress.totalChats,
-      totalMessages: session.progress.totalMessages,
-      qaPairsFound: session.result.qaPairs.length,
-      processesFound: session.result.processes.length,
-    },
+    stats: session.stats,
+    comparison: session.comparison?.map((c) => ({
+      model: c.model,
+      stats: c.stats,
+      qaPairsCount: c.result.qaPairs.length,
+      processesCount: c.result.processes.length,
+      result: c.result,
+    })),
   });
 }

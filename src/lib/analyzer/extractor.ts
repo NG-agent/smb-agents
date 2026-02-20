@@ -1,7 +1,5 @@
-import OpenAI from "openai";
+import { callLLM, callLLMComparison, type LLMResponse } from "./llm-client";
 import type { WAMessage } from "./whatsapp";
-
-const openai = new OpenAI();
 
 export interface ExtractedQAItem {
   question: string;
@@ -34,74 +32,22 @@ export interface AnalysisResult {
   };
 }
 
-/**
- * Group messages by chat into conversation threads
- */
-function groupByChat(messages: WAMessage[]): Map<string, WAMessage[]> {
-  const grouped = new Map<string, WAMessage[]>();
-  for (const msg of messages) {
-    const key = msg.chatId;
-    if (!grouped.has(key)) grouped.set(key, []);
-    grouped.get(key)!.push(msg);
-  }
-  // Sort each chat by timestamp
-  for (const [, msgs] of grouped) {
-    msgs.sort((a, b) => a.timestamp - b.timestamp);
-  }
-  return grouped;
+export interface AnalysisRunStats {
+  model: string;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCost: number;
+  totalLatencyMs: number;
+  batchCount: number;
 }
 
-/**
- * Format a chat thread for the LLM
- */
-function formatThread(messages: WAMessage[]): string {
-  return messages
-    .map((m) => `[${m.fromMe ? "BUSINESS" : "CUSTOMER"}] ${m.body}`)
-    .join("\n");
+export interface ComparisonResult {
+  model: string;
+  result: AnalysisResult;
+  stats: AnalysisRunStats;
 }
 
-/**
- * Analyze a batch of conversation threads
- */
-export async function analyzeConversations(
-  messages: WAMessage[],
-  model = "gpt-4o"
-): Promise<AnalysisResult> {
-  const grouped = groupByChat(messages);
-  const threads = Array.from(grouped.values());
-
-  // Process in batches to stay within context limits
-  const BATCH_SIZE = 20;
-  const allResults: AnalysisResult[] = [];
-
-  for (let i = 0; i < threads.length; i += BATCH_SIZE) {
-    const batch = threads.slice(i, i + BATCH_SIZE);
-    const formattedThreads = batch
-      .map(
-        (thread, idx) =>
-          `--- CONVERSATION ${i + idx + 1} (${thread[0]?.chatName || "Unknown"}) ---\n${formatThread(thread)}`
-      )
-      .join("\n\n");
-
-    const result = await analyzeBatch(formattedThreads, model);
-    allResults.push(result);
-  }
-
-  return mergeResults(allResults);
-}
-
-async function analyzeBatch(
-  conversations: string,
-  model: string
-): Promise<AnalysisResult> {
-  const response = await openai.chat.completions.create({
-    model,
-    temperature: 0.2,
-    response_format: { type: "json_object" },
-    messages: [
-      {
-        role: "system",
-        content: `You are a business analyst AI. Analyze WhatsApp conversations between a BUSINESS and their CUSTOMERS.
+const SYSTEM_PROMPT = `You are a business analyst AI. Analyze WhatsApp conversations between a BUSINESS and their CUSTOMERS.
 
 Extract:
 1. **Q&A Pairs**: Common questions customers ask and how the business typically answers. Generalize — don't include customer-specific details. Group similar questions.
@@ -140,23 +86,158 @@ Return JSON:
   }
 }
 
-Be thorough but avoid duplicates. Merge similar Q&As. Only include processes you see evidence for.`,
-      },
-      {
-        role: "user",
-        content: `Analyze these customer conversations:\n\n${conversations}`,
-      },
-    ],
-  });
+Be thorough but avoid duplicates. Merge similar Q&As. Only include processes you see evidence for.`;
 
-  const content = response.choices[0]?.message?.content;
-  if (!content) throw new Error("Empty LLM response");
+/**
+ * Group messages by chat into conversation threads
+ */
+function groupByChat(messages: WAMessage[]): Map<string, WAMessage[]> {
+  const grouped = new Map<string, WAMessage[]>();
+  for (const msg of messages) {
+    const key = msg.chatId;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key)!.push(msg);
+  }
+  for (const [, msgs] of grouped) {
+    msgs.sort((a, b) => a.timestamp - b.timestamp);
+  }
+  return grouped;
+}
 
-  return JSON.parse(content) as AnalysisResult;
+function formatThread(messages: WAMessage[]): string {
+  return messages
+    .map((m) => `[${m.fromMe ? "BUSINESS" : "CUSTOMER"}] ${m.body}`)
+    .join("\n");
+}
+
+function buildBatches(messages: WAMessage[], batchSize = 20): string[] {
+  const grouped = groupByChat(messages);
+  const threads = Array.from(grouped.values());
+  const batches: string[] = [];
+
+  for (let i = 0; i < threads.length; i += batchSize) {
+    const batch = threads.slice(i, i + batchSize);
+    batches.push(
+      batch
+        .map(
+          (thread, idx) =>
+            `--- CONVERSATION ${i + idx + 1} (${thread[0]?.chatName || "Unknown"}) ---\n${formatThread(thread)}`
+        )
+        .join("\n\n")
+    );
+  }
+
+  return batches;
 }
 
 /**
- * Merge multiple batch results, deduplicating
+ * Analyze conversations with a single model
+ */
+export async function analyzeConversations(
+  messages: WAMessage[],
+  model = "google/gemini-2.0-flash-001",
+  onProgress?: (batch: number, total: number) => void
+): Promise<{ result: AnalysisResult; stats: AnalysisRunStats }> {
+  const batches = buildBatches(messages);
+  const allResults: AnalysisResult[] = [];
+  const stats: AnalysisRunStats = {
+    model,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCost: 0,
+    totalLatencyMs: 0,
+    batchCount: batches.length,
+  };
+
+  for (let i = 0; i < batches.length; i++) {
+    onProgress?.(i + 1, batches.length);
+
+    const response = await callLLM(
+      model,
+      SYSTEM_PROMPT,
+      `Analyze these customer conversations:\n\n${batches[i]}`
+    );
+
+    stats.totalInputTokens += response.usage.inputTokens;
+    stats.totalOutputTokens += response.usage.outputTokens;
+    stats.totalCost += response.estimatedCost;
+    stats.totalLatencyMs += response.latencyMs;
+
+    try {
+      const parsed = JSON.parse(response.content) as AnalysisResult;
+      allResults.push(parsed);
+    } catch {
+      console.error(`Failed to parse LLM response for batch ${i + 1}`);
+    }
+  }
+
+  return { result: mergeResults(allResults), stats };
+}
+
+/**
+ * Run analysis with multiple models in parallel for comparison
+ */
+export async function analyzeConversationsComparison(
+  messages: WAMessage[],
+  models: string[],
+  onProgress?: (model: string, batch: number, total: number) => void
+): Promise<ComparisonResult[]> {
+  const batches = buildBatches(messages);
+  const comparisons: ComparisonResult[] = [];
+
+  // Run each model independently
+  const promises = models.map(async (model) => {
+    const allResults: AnalysisResult[] = [];
+    const stats: AnalysisRunStats = {
+      model,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCost: 0,
+      totalLatencyMs: 0,
+      batchCount: batches.length,
+    };
+
+    for (let i = 0; i < batches.length; i++) {
+      onProgress?.(model, i + 1, batches.length);
+
+      try {
+        const response = await callLLM(
+          model,
+          SYSTEM_PROMPT,
+          `Analyze these customer conversations:\n\n${batches[i]}`
+        );
+
+        stats.totalInputTokens += response.usage.inputTokens;
+        stats.totalOutputTokens += response.usage.outputTokens;
+        stats.totalCost += response.estimatedCost;
+        stats.totalLatencyMs += response.latencyMs;
+
+        const parsed = JSON.parse(response.content) as AnalysisResult;
+        allResults.push(parsed);
+      } catch (err) {
+        console.error(`Model ${model} failed on batch ${i + 1}:`, err);
+      }
+    }
+
+    return {
+      model,
+      result: mergeResults(allResults),
+      stats,
+    };
+  });
+
+  const results = await Promise.allSettled(promises);
+  for (const r of results) {
+    if (r.status === "fulfilled") {
+      comparisons.push(r.value);
+    }
+  }
+
+  return comparisons;
+}
+
+/**
+ * Merge multiple batch results
  */
 function mergeResults(results: AnalysisResult[]): AnalysisResult {
   const merged: AnalysisResult = {
@@ -168,7 +249,6 @@ function mergeResults(results: AnalysisResult[]): AnalysisResult {
   for (const result of results) {
     merged.qaPairs.push(...(result.qaPairs || []));
     merged.processes.push(...(result.processes || []));
-    // Take the most complete business profile
     if (result.businessProfile) {
       merged.businessProfile = {
         ...merged.businessProfile,
@@ -179,6 +259,5 @@ function mergeResults(results: AnalysisResult[]): AnalysisResult {
     }
   }
 
-  // TODO: deduplicate similar Q&As and processes with a second LLM pass
   return merged;
 }
