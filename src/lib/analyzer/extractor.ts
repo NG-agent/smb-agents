@@ -86,6 +86,8 @@ Return JSON:
   }
 }
 
+CRITICAL: Respond in the SAME LANGUAGE as the conversations. If conversations are in Hebrew, ALL output (questions, answers, process names, descriptions, steps, trigger phrases) MUST be in Hebrew. If mixed languages, use the dominant language. Only the JSON keys and category values should remain in English.
+
 Be thorough but avoid duplicates. Merge similar Q&As. Only include processes you see evidence for.`;
 
 /**
