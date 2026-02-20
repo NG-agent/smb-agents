@@ -28,6 +28,7 @@ model Workspace {
   processes      Process[]
   agents         Agent[]
   buildingBlocks BuildingBlock[]
+  analysisSessions AnalysisSession[]
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 }
@@ -266,6 +267,56 @@ model McpServer {
   tools     Json?    // discovered tools cache
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// ─── Auto Analyzer (Phase 1) ────────────────────────────────
+
+model AnalysisSession {
+  id            String          @id @default(cuid())
+  workspaceId   String
+  workspace     Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  status        String          @default("connecting") // connecting, fetching, analyzing, review, completed
+  waSessionData Json?           // encrypted WA Web session for reconnect
+  chatCount     Int             @default(0)
+  messageCount  Int             @default(0)
+  extractedQAs  ExtractedQA[]
+  extractedProcesses ExtractedProcess[]
+  businessProfile Json?         // auto-detected business info (name, hours, location, services)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+}
+
+model ExtractedQA {
+  id          String          @id @default(cuid())
+  sessionId   String
+  session     AnalysisSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  question    String
+  answer      String
+  category    String?         // e.g. pricing, hours, services, policies
+  sourceChat  String?         // which chat it was extracted from
+  sourceExamples Json?        // sample messages that led to this extraction
+  confidence  Float           @default(0)
+  approved    Boolean         @default(false) // user reviewed & approved
+  deleted     Boolean         @default(false) // user rejected
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+}
+
+model ExtractedProcess {
+  id          String          @id @default(cuid())
+  sessionId   String
+  session     AnalysisSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  name        String          // e.g. "Book Appointment", "Cancel Order"
+  description String?
+  steps       Json?           // ordered steps the customer goes through
+  triggerPhrases Json?        // phrases that indicate this process
+  sourceExamples Json?        // sample conversations showing this process
+  category    String?         // booking, cancellation, inquiry, order, etc.
+  confidence  Float           @default(0)
+  approved    Boolean         @default(false)
+  deleted     Boolean         @default(false)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
 }
 
 // ─── Audit Log ──────────────────────────────────────────────
