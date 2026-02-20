@@ -1,0 +1,107 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Business account (the SMB customer)
+model Business {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique
+  plan      String   @default("free") // free, pro, enterprise
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  users     User[]
+  agents    Agent[]
+}
+
+// Users within a business
+model User {
+  id         String   @id @default(cuid())
+  email      String   @unique
+  name       String
+  role       String   @default("member") // owner, admin, member
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+// AI Agent created by a business
+model Agent {
+  id          String       @id @default(cuid())
+  name        String
+  description String?
+  status      String       @default("draft") // draft, active, paused
+  businessId  String
+  business    Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  skills      AgentSkill[]
+  channels    Channel[]
+  conversations Conversation[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
+// Skill template (e.g., customer service, table booking, haircut booking)
+model SkillTemplate {
+  id          String       @id @default(cuid())
+  slug        String       @unique
+  name        String
+  description String
+  category    String       // service, booking, support, sales
+  config      Json         // default configuration schema
+  createdAt   DateTime     @default(now())
+  agentSkills AgentSkill[]
+}
+
+// Skill assigned to an agent with custom config
+model AgentSkill {
+  id         String        @id @default(cuid())
+  agentId    String
+  agent      Agent         @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  templateId String
+  template   SkillTemplate @relation(fields: [templateId], references: [id])
+  config     Json          // business-specific overrides
+  enabled    Boolean       @default(true)
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  @@unique([agentId, templateId])
+}
+
+// Communication channel (WhatsApp, web widget, etc.)
+model Channel {
+  id        String   @id @default(cuid())
+  type      String   // whatsapp, webchat, telegram, sms
+  config    Json     // channel-specific credentials/settings
+  agentId   String
+  agent     Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Conversation log
+model Conversation {
+  id        String    @id @default(cuid())
+  agentId   String
+  agent     Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  channel   String
+  contactId String?   // external customer identifier
+  messages  Message[]
+  status    String    @default("open") // open, resolved, escalated
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String       // user, assistant, system
+  content        String
+  createdAt      DateTime     @default(now())
+}
