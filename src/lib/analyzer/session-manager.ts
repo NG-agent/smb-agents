@@ -16,6 +16,8 @@ export interface AnalysisSessionState {
   stats: AnalysisRunStats | null;
   comparison: ComparisonResult[] | null;
   error: string | null;
+  excludedChats: Set<string>;
+  excludedMessages: Set<string>;
   createdAt: number;
 }
 
@@ -50,6 +52,8 @@ class SessionManager {
       stats: null,
       comparison: null,
       error: null,
+      excludedChats: new Set(),
+      excludedMessages: new Set(),
       createdAt: Date.now(),
     };
 
@@ -134,11 +138,8 @@ class SessionManager {
     const { daysBack = 90, model = "google/gemini-2.0-flash-001" } = options;
 
     try {
-      // Get already-synced messages (no need to fetch — they came via history sync)
-      const { chats, messages } = session.connector.getMessages({
-        daysBack,
-        excludeGroups: true,
-      });
+      // Get messages filtered by user exclusions
+      const { chats, messages } = this.getFilteredMessages(id, { daysBack });
 
       session.progress = {
         phase: "analyzing",
@@ -202,10 +203,7 @@ class SessionManager {
     } = options;
 
     try {
-      const { chats, messages } = session.connector.getMessages({
-        daysBack,
-        excludeGroups: true,
-      });
+      const { chats, messages } = this.getFilteredMessages(id, { daysBack });
 
       session.progress = {
         phase: "analyzing",
@@ -254,6 +252,57 @@ class SessionManager {
       session.progress = { phase: "error" };
       throw err;
     }
+  }
+
+  // ── Exclusion management ──
+
+  excludeChat(id: string, chatId: string) {
+    const session = this.sessions.get(id);
+    if (session) session.excludedChats.add(chatId);
+  }
+
+  includeChat(id: string, chatId: string) {
+    const session = this.sessions.get(id);
+    if (session) session.excludedChats.delete(chatId);
+  }
+
+  excludeMessage(id: string, messageId: string) {
+    const session = this.sessions.get(id);
+    if (session) session.excludedMessages.add(messageId);
+  }
+
+  includeMessage(id: string, messageId: string) {
+    const session = this.sessions.get(id);
+    if (session) session.excludedMessages.delete(messageId);
+  }
+
+  getExcludedChats(id: string): Set<string> {
+    return this.sessions.get(id)?.excludedChats || new Set();
+  }
+
+  getExcludedMessages(id: string): Set<string> {
+    return this.sessions.get(id)?.excludedMessages || new Set();
+  }
+
+  /**
+   * Get messages filtered by exclusions
+   */
+  getFilteredMessages(id: string, options: { daysBack?: number } = {}) {
+    const session = this.sessions.get(id);
+    if (!session) return { chats: [], messages: [] };
+
+    const { chats, messages } = session.connector.getMessages({
+      ...options,
+      excludeGroups: true,
+    });
+
+    const filteredMessages = messages.filter(
+      (m) => !session.excludedChats.has(m.chatId) && !session.excludedMessages.has(m.id)
+    );
+
+    const filteredChats = chats.filter((c) => !session.excludedChats.has(c.id));
+
+    return { chats: filteredChats, messages: filteredMessages };
   }
 
   async destroy(id: string): Promise<void> {
