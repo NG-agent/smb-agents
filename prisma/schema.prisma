@@ -7,101 +7,276 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// Business account (the SMB customer)
-model Business {
+// ─── Organization & Users ────────────────────────────────────
+
+model Organization {
+  id        String      @id @default(cuid())
+  name      String
+  plan      String      @default("free") // free, pro, enterprise
+  workspaces Workspace[]
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+}
+
+model Workspace {
+  id             String         @id @default(cuid())
+  name           String
+  organizationId String
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  groups         Group[]
+  members        WorkspaceMember[]
+  processes      Process[]
+  agents         Agent[]
+  buildingBlocks BuildingBlock[]
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+}
+
+model Group {
+  id          String    @id @default(cuid())
+  name        String
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  members     GroupMember[]
+  createdAt   DateTime  @default(now())
+}
+
+model User {
+  id               String            @id @default(cuid())
+  email            String            @unique
+  name             String
+  avatarUrl        String?
+  authProvider     String            @default("email") // email, google, sso
+  workspaceMemberships WorkspaceMember[]
+  groupMemberships GroupMember[]
+  apiKeys          ApiKey[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+}
+
+model WorkspaceMember {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  role        String    @default("viewer") // owner, admin, process_designer, agent_manager, operator, viewer
+  createdAt   DateTime  @default(now())
+
+  @@unique([userId, workspaceId])
+}
+
+model GroupMember {
+  id      String @id @default(cuid())
+  userId  String
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  groupId String
+  group   Group  @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, groupId])
+}
+
+model ApiKey {
   id        String   @id @default(cuid())
   name      String
-  email     String   @unique
-  plan      String   @default("free") // free, pro, enterprise
+  keyHash   String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lastUsed  DateTime?
+  expiresAt DateTime?
   createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  users     User[]
-  agents    Agent[]
 }
 
-// Users within a business
-model User {
-  id         String   @id @default(cuid())
-  email      String   @unique
-  name       String
-  role       String   @default("member") // owner, admin, member
-  businessId String
-  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+// ─── Building Blocks (Integrations) ─────────────────────────
+
+model BuildingBlock {
+  id          String    @id @default(cuid())
+  name        String                          // e.g. "Customer Service Email"
+  type        String                          // email_smtp, whatsapp, slack, webhook, etc.
+  scope       String    @default("global")    // global, private, mixed
+  config      Json                            // connection config (encrypted credentials ref)
+  healthOk    Boolean   @default(false)
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  ownerId     String?                         // for private-scoped blocks
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 }
 
-// AI Agent created by a business
-model Agent {
-  id          String       @id @default(cuid())
+// ─── Process Designer (BPMN) ────────────────────────────────
+
+model Process {
+  id          String           @id @default(cuid())
   name        String
   description String?
-  status      String       @default("draft") // draft, active, paused
-  businessId  String
-  business    Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  skills      AgentSkill[]
-  channels    Channel[]
-  conversations Conversation[]
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  status      String           @default("draft") // draft, active, paused, archived
+  version     Int              @default(1)
+  bpmnXml     String?          // BPMN 2.0 XML definition
+  bpmnJson    Json?            // Parsed flow for execution engine
+  variables   Json?            // Process variable definitions
+  workspaceId String
+  workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  triggers    ProcessTrigger[]
+  versions    ProcessVersion[]
+  executions  ProcessExecution[]
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
 }
 
-// Skill template (e.g., customer service, table booking, haircut booking)
-model SkillTemplate {
-  id          String       @id @default(cuid())
-  slug        String       @unique
-  name        String
-  description String
-  category    String       // service, booking, support, sales
-  config      Json         // default configuration schema
-  createdAt   DateTime     @default(now())
-  agentSkills AgentSkill[]
-}
-
-// Skill assigned to an agent with custom config
-model AgentSkill {
-  id         String        @id @default(cuid())
-  agentId    String
-  agent      Agent         @relation(fields: [agentId], references: [id], onDelete: Cascade)
-  templateId String
-  template   SkillTemplate @relation(fields: [templateId], references: [id])
-  config     Json          // business-specific overrides
-  enabled    Boolean       @default(true)
-  createdAt  DateTime      @default(now())
-  updatedAt  DateTime      @updatedAt
-
-  @@unique([agentId, templateId])
-}
-
-// Communication channel (WhatsApp, web widget, etc.)
-model Channel {
+model ProcessVersion {
   id        String   @id @default(cuid())
-  type      String   // whatsapp, webchat, telegram, sms
-  config    Json     // channel-specific credentials/settings
-  agentId   String
-  agent     Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  processId String
+  process   Process  @relation(fields: [processId], references: [id], onDelete: Cascade)
+  version   Int
+  bpmnXml   String?
+  bpmnJson  Json?
+  changelog String?
+  createdAt DateTime @default(now())
+}
+
+// ─── Triggers ───────────────────────────────────────────────
+
+model ProcessTrigger {
+  id        String  @id @default(cuid())
+  processId String
+  process   Process @relation(fields: [processId], references: [id], onDelete: Cascade)
+  type      String  // webhook, message, timer_scheduled, timer_recurring, manual, event
+  config    Json    // trigger-specific config (cron, channel filters, webhook URL, etc.)
+  enabled   Boolean @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
 
-// Conversation log
-model Conversation {
-  id        String    @id @default(cuid())
+// ─── Process Execution ──────────────────────────────────────
+
+model ProcessExecution {
+  id         String     @id @default(cuid())
+  processId  String
+  process    Process    @relation(fields: [processId], references: [id], onDelete: Cascade)
+  status     String     @default("running") // running, completed, failed, paused, cancelled
+  variables  Json?      // runtime variable values
+  startedBy  String?    // user ID or trigger ID
+  taskLogs   TaskLog[]
+  startedAt  DateTime   @default(now())
+  completedAt DateTime?
+}
+
+model TaskLog {
+  id          String           @id @default(cuid())
+  executionId String
+  execution   ProcessExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  taskId      String           // BPMN element ID
+  taskType    String           // service_task, user_task, agent_block, gateway, etc.
+  status      String           @default("pending") // pending, running, completed, failed, skipped
+  input       Json?
+  output      Json?
+  error       String?
+  startedAt   DateTime         @default(now())
+  completedAt DateTime?
+}
+
+// ─── Agents ─────────────────────────────────────────────────
+
+model Agent {
+  id            String         @id @default(cuid())
+  name          String
+  description   String?
+  type          String         @default("external") // internal, external, hybrid
+  status        String         @default("draft")    // draft, active, paused
+  model         String         @default("gpt-4o")   // LLM model
+  systemPrompt  String?
+  config        Json?          // temperature, max_tokens, etc.
+  workspaceId   String
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  subAgents     SubAgent[]
+  agentTools    AgentTool[]
+  conversations Conversation[]
+  channels      AgentChannel[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
+
+model SubAgent {
+  id              String @id @default(cuid())
+  name            String
+  parentAgentId   String
+  parentAgent     Agent  @relation(fields: [parentAgentId], references: [id], onDelete: Cascade)
+  triggerKeywords Json   // string array
+  systemPrompt    String?
+  model           String?
+  createdAt       DateTime @default(now())
+}
+
+model AgentTool {
+  id        String @id @default(cuid())
   agentId   String
-  agent     Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
-  channel   String
-  contactId String?   // external customer identifier
-  messages  Message[]
-  status    String    @default("open") // open, resolved, escalated
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  agent     Agent  @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  toolType  String // process, mcp
+  toolRef   String // process ID or MCP tool name
+  description String?
+  config    Json?
+  createdAt DateTime @default(now())
+}
+
+model AgentChannel {
+  id        String @id @default(cuid())
+  agentId   String
+  agent     Agent  @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  type      String // whatsapp, webchat, telegram, slack, sms
+  config    Json
+  enabled   Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Conversations ──────────────────────────────────────────
+
+model Conversation {
+  id         String    @id @default(cuid())
+  agentId    String
+  agent      Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  channel    String
+  contactId  String?   // external customer identifier
+  status     String    @default("open") // open, resolved, escalated, closed
+  metadata   Json?     // user profile, auth info
+  messages   Message[]
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
 }
 
 model Message {
   id             String       @id @default(cuid())
   conversationId String
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  role           String       // user, assistant, system
+  role           String       // user, assistant, system, tool
   content        String
+  metadata       Json?        // token usage, tool calls, etc.
   createdAt      DateTime     @default(now())
+}
+
+// ─── MCP Servers ────────────────────────────────────────────
+
+model McpServer {
+  id        String   @id @default(cuid())
+  name      String
+  url       String
+  authType  String?  // api_key, oauth, custom
+  authConfig Json?
+  healthOk  Boolean  @default(false)
+  tools     Json?    // discovered tools cache
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Audit Log ──────────────────────────────────────────────
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  resource  String
+  resourceId String?
+  details   Json?
+  ip        String?
+  createdAt DateTime @default(now())
 }

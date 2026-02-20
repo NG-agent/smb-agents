@@ -1,27 +1,25 @@
-# SMB Agents
+# SMB Agents — Business Process AI Platform
 
-AI agent management platform for small & medium businesses. Create, configure, and deploy AI agents with plug-and-play skills like customer service, restaurant table booking, haircut appointments, and more.
+Low-code/no-code platform for SMBs to build, deploy, and manage AI agents within BPMN business process workflows.
 
 ## Tech Stack
 
-- **Next.js 16** (App Router)
-- **TypeScript**
-- **PostgreSQL** + Prisma ORM
-- **Tailwind CSS**
+| Layer | Technology |
+|-------|-----------|
+| Frontend | Next.js, React, Tailwind, React Flow (BPMN editor) |
+| Backend | Next.js API routes (→ NestJS later) |
+| Database | PostgreSQL + Prisma |
+| Auth | SuperTokens (SaaS) / Keycloak (Enterprise) |
+| Secrets | OpenBao |
+| Queue | Redis Streams |
+| Storage | S3/MinIO |
 
 ## Getting Started
 
 ```bash
-# Install dependencies
 npm install
-
-# Set up your database URL in .env
-# DATABASE_URL="postgresql://user:pass@localhost:5432/smb_agents"
-
-# Run migrations
+cp .env.example .env   # configure DATABASE_URL
 npx prisma migrate dev
-
-# Start dev server
 npm run dev
 ```
 
@@ -29,23 +27,28 @@ npm run dev
 
 ```
 src/
-├── app/           # Next.js App Router pages & API routes
-│   ├── api/       # REST API endpoints
-│   ├── dashboard/ # Business dashboard
-│   └── agents/    # Agent management UI
-├── components/    # Reusable React components
-├── lib/           # Utilities (Prisma client, helpers)
-└── types/         # TypeScript types
+├── app/                # Next.js App Router
+│   ├── api/            # REST API
+│   ├── (auth)/         # Auth pages
+│   ├── (dashboard)/    # Dashboard layout
+│   │   ├── processes/  # Process designer
+│   │   ├── agents/     # Agent management
+│   │   ├── blocks/     # Building blocks
+│   │   └── analytics/  # Dashboards
+│   └── chat/           # External agent chat widget
+├── components/         # Shared React components
+├── lib/                # Prisma, auth, utils
+└── types/              # TypeScript types
 prisma/
-└── schema.prisma  # Database schema
+└── schema.prisma
+docs/
+├── PRD.md              # Product requirements (summary)
+└── PRD-full.md         # Full PRD
 ```
 
-## Data Model
+## Roadmap
 
-- **Business** → SMB customer account
-- **User** → Team members within a business
-- **Agent** → AI agent instance
-- **SkillTemplate** → Reusable skill blueprints (customer service, bookings, etc.)
-- **AgentSkill** → Skill assigned to an agent with custom config
-- **Channel** → Communication channel (WhatsApp, webchat, Telegram)
-- **Conversation / Message** → Chat history & logs
+- **Phase 1 (MVP):** Auth, basic blocks (Email/Webhook/Slack), BPMN designer, simple agent router
+- **Phase 2:** Full RBAC, extended integrations, all agent modes, HITL, analytics
+- **Phase 3:** Multi-agent, external auth, MCP, process-as-tool
+- **Phase 4:** SSO/SAML, self-hosted, white-labeling
