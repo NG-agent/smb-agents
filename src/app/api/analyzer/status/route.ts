@@ -4,6 +4,7 @@ import { sessionManager } from "@/lib/analyzer/session-manager";
 /**
  * GET /api/analyzer/status?sessionId=xxx
  * Poll session status (connection + sync progress + analysis progress)
+ * Automatically tries to restore session from disk if not in memory.
  */
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -13,7 +14,16 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "sessionId required" }, { status: 400 });
   }
 
-  const session = sessionManager.get(sessionId);
+  let session = sessionManager.get(sessionId);
+
+  // Try to restore from disk if not in memory
+  if (!session) {
+    const restored = await sessionManager.restore(sessionId);
+    if (restored) {
+      session = sessionManager.get(sessionId);
+    }
+  }
+
   if (!session) {
     return NextResponse.json({ error: "Session not found" }, { status: 404 });
   }

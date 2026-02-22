@@ -19,6 +19,19 @@ export interface ExtractedProcessItem {
   sourceExamples: string[];
 }
 
+export interface ToneProfile {
+  overall: string;           // e.g. "Professional & Friendly"
+  formality: "formal" | "semi-formal" | "casual" | "very-casual";
+  warmth: "cold" | "neutral" | "warm" | "very-warm";
+  humor: "none" | "occasional" | "frequent";
+  emoji: "none" | "minimal" | "moderate" | "heavy";
+  responseSpeed: "immediate" | "within-hours" | "slow";
+  greetingStyle?: string;    // e.g. "שלום! מה שלומך?"
+  closingStyle?: string;     // e.g. "תודה רבה, יום טוב!"
+  samplePhrases: string[];   // characteristic phrases the business uses
+  languageNotes?: string;    // e.g. "Mixes Hebrew and English terms"
+}
+
 export interface AnalysisResult {
   qaPairs: ExtractedQAItem[];
   processes: ExtractedProcessItem[];
@@ -30,6 +43,7 @@ export interface AnalysisResult {
     location?: string;
     language?: string;
   };
+  toneProfile?: ToneProfile;
 }
 
 export interface AnalysisRunStats {
@@ -83,12 +97,24 @@ Return JSON:
     "hours": "business hours if mentioned",
     "location": "location if mentioned",
     "language": "primary language of conversations"
+  },
+  "toneProfile": {
+    "overall": "short description of the business tone, e.g. Professional & Friendly",
+    "formality": "formal|semi-formal|casual|very-casual",
+    "warmth": "cold|neutral|warm|very-warm",
+    "humor": "none|occasional|frequent",
+    "emoji": "none|minimal|moderate|heavy",
+    "responseSpeed": "immediate|within-hours|slow",
+    "greetingStyle": "typical greeting phrase used by the business, or null",
+    "closingStyle": "typical closing phrase used by the business, or null",
+    "samplePhrases": ["3-5 characteristic phrases the business frequently uses"],
+    "languageNotes": "any notes about language mixing, slang, formality shifts"
   }
 }
 
-CRITICAL: Respond in the SAME LANGUAGE as the conversations. If conversations are in Hebrew, ALL output (questions, answers, process names, descriptions, steps, trigger phrases) MUST be in Hebrew. If mixed languages, use the dominant language. Only the JSON keys and category values should remain in English.
+CRITICAL: Respond in the SAME LANGUAGE as the conversations. If conversations are in Hebrew, ALL output (questions, answers, process names, descriptions, steps, trigger phrases, tone samplePhrases, greetingStyle, closingStyle) MUST be in Hebrew. If mixed languages, use the dominant language. Only the JSON keys and category/enum values should remain in English.
 
-Be thorough but avoid duplicates. Merge similar Q&As. Only include processes you see evidence for.`;
+Be thorough but avoid duplicates. Merge similar Q&As. Only include processes you see evidence for. For toneProfile, analyze ONLY the BUSINESS messages to determine the business's communication style.`;
 
 /**
  * Group messages by chat into conversation threads
@@ -258,6 +284,10 @@ function mergeResults(results: AnalysisResult[]): AnalysisResult {
           Object.entries(result.businessProfile).filter(([, v]) => v != null)
         ),
       };
+    }
+    // Use the first non-null tone profile (from the batch with most data)
+    if (result.toneProfile && !merged.toneProfile) {
+      merged.toneProfile = result.toneProfile;
     }
   }
 

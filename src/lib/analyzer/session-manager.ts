@@ -1,4 +1,4 @@
-import { WhatsAppConnector, type ConnectionState, type WAMessage, type WAChat } from "./whatsapp";
+import { WhatsAppConnector, type ConnectionState, type WAMessage, type WAChat, loadUserSessionMap, saveUserSessionMap } from "./whatsapp";
 import {
   analyzeConversations,
   analyzeConversationsComparison,
@@ -39,9 +39,60 @@ export interface ProgressState {
 class SessionManager {
   private sessions = new Map<string, AnalysisSessionState>();
 
-  async create(): Promise<string> {
-    const id = `as_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  /**
+   * Get or create a session for a user. Reuses existing connected session.
+   */
+  async getOrCreate(userId: string = "default"): Promise<string> {
+    const map = await loadUserSessionMap();
+    const existingId = map[userId];
 
+    // Check if we have a live session in memory
+    if (existingId) {
+      const existing = this.sessions.get(existingId);
+      if (existing && (existing.connection.status === "ready" || existing.connection.status === "syncing" || existing.connection.status === "qr" || existing.connection.status === "connecting")) {
+        return existingId;
+      }
+      // Session not in memory — check if auth dir exists on disk and re-init
+      const fs = await import("fs/promises");
+      const path = await import("path");
+      const authDir = path.join(process.cwd(), ".wa-sessions", existingId);
+      try {
+        await fs.access(authDir);
+        // Auth exists on disk, re-initialize
+        await this.initSession(existingId);
+        return existingId;
+      } catch {
+        // Auth dir gone, fall through to create new
+      }
+    }
+
+    // Create new and map to user
+    const id = await this.create();
+    map[userId] = id;
+    await saveUserSessionMap(map);
+    return id;
+  }
+
+  /**
+   * Restore a specific session by ID (e.g. from client localStorage).
+   * Returns true if restored, false if not found.
+   */
+  async restore(sessionId: string): Promise<boolean> {
+    if (this.sessions.has(sessionId)) return true;
+
+    const fs = await import("fs/promises");
+    const path = await import("path");
+    const authDir = path.join(process.cwd(), ".wa-sessions", sessionId);
+    try {
+      await fs.access(authDir);
+      await this.initSession(sessionId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async initSession(id: string): Promise<void> {
     const connector = new WhatsAppConnector(id);
     const session: AnalysisSessionState = {
       id,
@@ -57,6 +108,12 @@ class SessionManager {
       createdAt: Date.now(),
     };
 
+    this.setupListeners(session, connector);
+    this.sessions.set(id, session);
+    await connector.initialize();
+  }
+
+  private setupListeners(session: AnalysisSessionState, connector: WhatsAppConnector) {
     connector.on("qr", (qr: string) => {
       session.connection = { status: "qr", qrCode: qr };
     });
@@ -84,9 +141,28 @@ class SessionManager {
     connector.on("progress", (p: Partial<ProgressState>) => {
       session.progress = { ...session.progress, ...p };
     });
+  }
 
-    this.sessions.set(id, session);
-    await connector.initialize();
+  /**
+   * Rescan messages for a session (re-sync without QR)
+   */
+  rescan(id: string): boolean {
+    const session = this.sessions.get(id);
+    if (!session) return false;
+    session.result = null;
+    session.stats = null;
+    session.comparison = null;
+    session.error = null;
+    session.excludedChats.clear();
+    session.excludedMessages.clear();
+    session.connector.rescan();
+    return true;
+  }
+
+  async create(): Promise<string> {
+    const id = `as_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    await this.initSession(id);
     return id;
   }
 

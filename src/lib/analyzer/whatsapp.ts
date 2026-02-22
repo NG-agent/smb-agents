@@ -36,6 +36,20 @@ export interface ConnectionState {
 }
 
 const AUTH_DIR = path.join(process.cwd(), ".wa-sessions");
+const USER_SESSION_MAP_FILE = path.join(AUTH_DIR, "user-sessions.json");
+
+/** Map userId → sessionId for persistence */
+async function loadUserSessionMap(): Promise<Record<string, string>> {
+  try {
+    const data = await fs.readFile(USER_SESSION_MAP_FILE, "utf-8");
+    return JSON.parse(data);
+  } catch { return {}; }
+}
+
+async function saveUserSessionMap(map: Record<string, string>): Promise<void> {
+  await fs.mkdir(AUTH_DIR, { recursive: true });
+  await fs.writeFile(USER_SESSION_MAP_FILE, JSON.stringify(map, null, 2));
+}
 
 export class WhatsAppConnector extends EventEmitter {
   private socket: WASocket | null = null;
@@ -323,6 +337,30 @@ export class WhatsAppConnector extends EventEmitter {
     };
   }
 
+  /**
+   * Rescan: clear collected messages and re-sync history
+   */
+  rescan(): void {
+    this.messages = [];
+    this.chats.clear();
+    this.contacts.clear();
+    this.syncProgress = 0;
+    this.syncDone = false;
+    this.state = { status: "syncing" };
+    this.emit("progress", { phase: "syncing", totalMessages: 0, totalChats: 0, syncProgress: 0 });
+    // Request history re-sync if socket is connected
+    if (this.socket) {
+      // Re-initialize to trigger fresh history sync
+      this.socket.end(undefined);
+      this.socket = null;
+      this.initialize();
+    }
+  }
+
+  isConnected(): boolean {
+    return this.state.status === "ready";
+  }
+
   async destroy(): Promise<void> {
     if (this.socket) {
       this.socket.end(undefined);
@@ -335,3 +373,5 @@ export class WhatsAppConnector extends EventEmitter {
     await fs.rm(authDir, { recursive: true, force: true });
   }
 }
+
+export { loadUserSessionMap, saveUserSessionMap };
