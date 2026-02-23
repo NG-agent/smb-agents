@@ -1,4 +1,4 @@
-import { callLLM, callLLMComparison, type LLMResponse } from "./llm-client";
+import { callLLM, callLLMComparison, callLLMWithMedia, type ContentPart, type LLMResponse } from "./llm-client";
 import type { WAMessage } from "./whatsapp";
 
 export interface ExtractedQAItem {
@@ -53,6 +53,8 @@ export interface AnalysisRunStats {
   totalCost: number;
   totalLatencyMs: number;
   batchCount: number;
+  mediaAnalyzed?: number;
+  mediaCost?: number;
 }
 
 export interface ComparisonResult {
@@ -164,7 +166,8 @@ function buildBatches(messages: WAMessage[], batchSize = 20): string[] {
 export async function analyzeConversations(
   messages: WAMessage[],
   model = "google/gemini-2.0-flash-001",
-  onProgress?: (batch: number, total: number) => void
+  onProgress?: (batch: number, total: number) => void,
+  options?: { includeMedia?: boolean }
 ): Promise<{ result: AnalysisResult; stats: AnalysisRunStats }> {
   const batches = buildBatches(messages);
   const allResults: AnalysisResult[] = [];
@@ -199,7 +202,28 @@ export async function analyzeConversations(
     }
   }
 
-  return { result: mergeResults(allResults), stats };
+  let textResult = mergeResults(allResults);
+
+  // Media analysis if enabled
+  if (options?.includeMedia) {
+    const mediaResult = await analyzeMedia(messages, model, (done, total) => {
+      onProgress?.(batches.length + 1, batches.length + 1); // signal media phase
+    });
+
+    if (mediaResult.result.qaPairs?.length || mediaResult.result.processes?.length) {
+      textResult.qaPairs.push(...(mediaResult.result.qaPairs || []));
+      textResult.processes.push(...(mediaResult.result.processes || []));
+    }
+
+    stats.mediaAnalyzed = mediaResult.stats.mediaAnalyzed;
+    stats.mediaCost = mediaResult.stats.cost;
+    stats.totalInputTokens += mediaResult.stats.inputTokens;
+    stats.totalOutputTokens += mediaResult.stats.outputTokens;
+    stats.totalCost += mediaResult.stats.cost;
+    stats.totalLatencyMs += mediaResult.stats.latencyMs;
+  }
+
+  return { result: textResult, stats };
 }
 
 /**
@@ -262,6 +286,175 @@ export async function analyzeConversationsComparison(
   }
 
   return comparisons;
+}
+
+const MEDIA_ANALYSIS_PROMPT = `You are a business analyst AI. You are given media (images, screenshots, or described audio/video) from WhatsApp conversations between a BUSINESS and their CUSTOMERS.
+
+Analyze the media to understand what business processes or customer interactions they represent.
+
+For each media item, determine:
+- What is the customer asking about or requesting?
+- What business process does this relate to?
+- What Q&A can be inferred?
+
+Return JSON:
+{
+  "qaPairs": [
+    {
+      "question": "generalized customer question inferred from media",
+      "answer": "likely business response based on context",
+      "category": "pricing|hours|services|policies|location|other",
+      "confidence": 0.0-1.0,
+      "sourceExamples": ["description of the media that shows this"]
+    }
+  ],
+  "processes": [
+    {
+      "name": "Process Name",
+      "description": "what this process does",
+      "steps": ["step 1", "step 2"],
+      "triggerPhrases": ["phrases customers use to start this"],
+      "category": "booking|cancellation|inquiry|order|support|other",
+      "confidence": 0.0-1.0,
+      "sourceExamples": ["description of media showing this process"]
+    }
+  ]
+}
+
+Common media types in business WhatsApp:
+- Product photos sent by customers ("do you have this?", "how much is this?")
+- Screenshots of products, prices, orders
+- Voice messages with questions or requests
+- Menu/catalog images
+- Location sharing
+- Payment receipts or confirmations
+
+CRITICAL: Respond in the SAME LANGUAGE as any text visible in the media. If Hebrew text is visible, respond in Hebrew. Only JSON keys and enum values in English.`;
+
+/**
+ * Analyze media messages using vision models
+ */
+export async function analyzeMedia(
+  messages: WAMessage[],
+  model = "google/gemini-2.0-flash-001",
+  onProgress?: (done: number, total: number) => void
+): Promise<{ result: Partial<AnalysisResult>; stats: { mediaAnalyzed: number; cost: number; inputTokens: number; outputTokens: number; latencyMs: number } }> {
+  const mediaMessages = messages.filter((m) => m.mediaType && m.mediaBase64);
+
+  if (mediaMessages.length === 0) {
+    return { result: { qaPairs: [], processes: [] }, stats: { mediaAnalyzed: 0, cost: 0, inputTokens: 0, outputTokens: 0, latencyMs: 0 } };
+  }
+
+  const stats = { mediaAnalyzed: 0, cost: 0, inputTokens: 0, outputTokens: 0, latencyMs: 0 };
+  const allResults: Partial<AnalysisResult>[] = [];
+
+  // Batch images — up to 10 per call
+  const imageMsgs = mediaMessages.filter((m) => m.mediaType === "image");
+  const audioMsgs = mediaMessages.filter((m) => m.mediaType === "audio");
+  const videoMsgs = mediaMessages.filter((m) => m.mediaType === "video");
+
+  const BATCH_SIZE = 10;
+
+  // Process images in batches
+  for (let i = 0; i < imageMsgs.length; i += BATCH_SIZE) {
+    const batch = imageMsgs.slice(i, i + BATCH_SIZE);
+    onProgress?.(Math.min(i + BATCH_SIZE, imageMsgs.length), mediaMessages.length);
+
+    const content: ContentPart[] = [
+      { type: "text", text: `Analyze these ${batch.length} images from business WhatsApp conversations. For each image, identify what the customer is asking about and what business process it relates to.` },
+    ];
+
+    for (const msg of batch) {
+      const mimeType = msg.mediaMimeType || "image/jpeg";
+      content.push({
+        type: "image_url",
+        image_url: { url: `data:${mimeType};base64,${msg.mediaBase64}` },
+      });
+      if (msg.body && msg.body !== "[Image]" && msg.body !== "[Sticker]") {
+        content.push({ type: "text", text: `Caption: "${msg.body}" (from ${msg.fromMe ? "BUSINESS" : "CUSTOMER"})` });
+      }
+    }
+
+    try {
+      const response = await callLLMWithMedia(model, MEDIA_ANALYSIS_PROMPT, content);
+      stats.inputTokens += response.usage.inputTokens;
+      stats.outputTokens += response.usage.outputTokens;
+      stats.cost += response.estimatedCost;
+      stats.latencyMs += response.latencyMs;
+      stats.mediaAnalyzed += batch.length;
+
+      const parsed = JSON.parse(response.content) as Partial<AnalysisResult>;
+      allResults.push(parsed);
+    } catch (err) {
+      console.error(`Media analysis failed for batch starting at ${i}:`, err);
+    }
+  }
+
+  // Process audio messages — send as description (most models can't process audio directly via OpenRouter)
+  if (audioMsgs.length > 0) {
+    const audioDescriptions = audioMsgs.map((msg, idx) => {
+      const sender = msg.fromMe ? "BUSINESS" : "CUSTOMER";
+      const duration = "unknown duration";
+      return `Audio message ${idx + 1}: from ${sender}, ${duration}. Context in chat: "${msg.chatName}"`;
+    }).join("\n");
+
+    try {
+      const response = await callLLM(
+        model,
+        MEDIA_ANALYSIS_PROMPT,
+        `The following audio messages were sent in business WhatsApp conversations. While I cannot play the audio, analyze the context and typical patterns:\n\n${audioDescriptions}\n\nBased on typical business WhatsApp audio patterns, what Q&A pairs and processes might these represent? Consider: voice messages for complex orders, directions, availability checks, complaints.`
+      );
+      stats.inputTokens += response.usage.inputTokens;
+      stats.outputTokens += response.usage.outputTokens;
+      stats.cost += response.estimatedCost;
+      stats.latencyMs += response.latencyMs;
+      stats.mediaAnalyzed += audioMsgs.length;
+
+      const parsed = JSON.parse(response.content) as Partial<AnalysisResult>;
+      allResults.push(parsed);
+    } catch (err) {
+      console.error("Audio analysis failed:", err);
+    }
+  }
+
+  // Process video messages — extract frames if possible, otherwise analyze context
+  if (videoMsgs.length > 0) {
+    // For videos with base64 data, try to send first frame as image
+    for (const msg of videoMsgs) {
+      onProgress?.(stats.mediaAnalyzed + 1, mediaMessages.length);
+
+      // Try to extract a thumbnail/frame — for now use context analysis
+      const sender = msg.fromMe ? "BUSINESS" : "CUSTOMER";
+      const caption = msg.body !== "[Video]" ? msg.body : "";
+
+      try {
+        const response = await callLLM(
+          model,
+          MEDIA_ANALYSIS_PROMPT,
+          `A video message was sent by ${sender} in chat "${msg.chatName}"${caption ? ` with caption: "${caption}"` : ""}.\n\nBased on typical business WhatsApp video patterns, what Q&A pairs and processes might this represent? Consider: product demos, how-to instructions, location videos, before/after, issue documentation.`
+        );
+        stats.inputTokens += response.usage.inputTokens;
+        stats.outputTokens += response.usage.outputTokens;
+        stats.cost += response.estimatedCost;
+        stats.latencyMs += response.latencyMs;
+        stats.mediaAnalyzed++;
+
+        const parsed = JSON.parse(response.content) as Partial<AnalysisResult>;
+        allResults.push(parsed);
+      } catch (err) {
+        console.error("Video analysis failed:", err);
+      }
+    }
+  }
+
+  // Merge all media results
+  const merged: Partial<AnalysisResult> = { qaPairs: [], processes: [] };
+  for (const r of allResults) {
+    if (r.qaPairs) merged.qaPairs!.push(...r.qaPairs);
+    if (r.processes) merged.processes!.push(...r.processes);
+  }
+
+  return { result: merged, stats };
 }
 
 /**

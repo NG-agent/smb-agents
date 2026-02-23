@@ -1,6 +1,7 @@
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
+  downloadMediaMessage,
   type WASocket,
   type WAMessage as BaileysMessage,
   type Chat,
@@ -20,6 +21,9 @@ export interface WAMessage {
   body: string;
   timestamp: number;
   type: string;
+  mediaType?: "image" | "audio" | "video" | "document";
+  mediaBase64?: string;
+  mediaMimeType?: string;
 }
 
 export interface WAChat {
@@ -60,6 +64,7 @@ export class WhatsAppConnector extends EventEmitter {
   private chats = new Map<string, WAChat>();
   private contacts = new Map<string, Contact>();
   private messages: WAMessage[] = [];
+  private rawMessages = new Map<string, BaileysMessage>(); // id → raw for media download
   private syncProgress = 0;
   private syncDone = false;
 
@@ -139,7 +144,8 @@ export class WhatsAppConnector extends EventEmitter {
       // Store chats
       if (chats) {
         for (const chat of chats) {
-          const jid = chat.id;
+          const jid = chat.id ?? "";
+          if (!jid) continue;
           const isGroup = jid.endsWith("@g.us");
           this.chats.set(jid, {
             id: jid,
@@ -221,7 +227,8 @@ export class WhatsAppConnector extends EventEmitter {
     // ── Chat updates ──
     this.socket.ev.on("chats.upsert", (chats) => {
       for (const chat of chats) {
-        const jid = chat.id;
+        const jid = chat.id ?? "";
+        if (!jid) continue;
         const existing = this.chats.get(jid);
         if (existing) {
           existing.name = chat.name || existing.name;
@@ -306,27 +313,49 @@ export class WhatsAppConnector extends EventEmitter {
     if (!content) return null;
 
     let body = "";
+    let mediaType: WAMessage["mediaType"] = undefined;
+    let mediaMimeType: string | undefined;
+
     if (content.conversation) {
       body = content.conversation;
     } else if (content.extendedTextMessage?.text) {
       body = content.extendedTextMessage.text;
-    } else if (content.imageMessage?.caption) {
-      body = `[Image] ${content.imageMessage.caption}`;
-    } else if (content.videoMessage?.caption) {
-      body = `[Video] ${content.videoMessage.caption}`;
-    } else if (content.documentMessage?.title) {
-      body = `[Document] ${content.documentMessage.title}`;
+    } else if (content.imageMessage) {
+      mediaType = "image";
+      mediaMimeType = content.imageMessage.mimetype || "image/jpeg";
+      body = content.imageMessage.caption || "[Image]";
+    } else if (content.videoMessage) {
+      mediaType = "video";
+      mediaMimeType = content.videoMessage.mimetype || "video/mp4";
+      body = content.videoMessage.caption || "[Video]";
+    } else if (content.audioMessage) {
+      mediaType = "audio";
+      mediaMimeType = content.audioMessage.mimetype || "audio/ogg";
+      body = "[Audio message]";
+    } else if (content.documentMessage) {
+      body = `[Document] ${content.documentMessage.title || content.documentMessage.fileName || ""}`;
+    } else if (content.stickerMessage) {
+      body = "[Sticker]";
+      mediaType = "image";
+      mediaMimeType = "image/webp";
     } else {
       return null;
     }
 
-    if (!body.trim()) return null;
+    if (!body.trim() && !mediaType) return null;
 
     const chatId = msg.key.remoteJid || "";
     if (!chatId || chatId === "status@broadcast") return null;
 
+    const id = msg.key.id || "";
+
+    // Store raw message for later media download
+    if (mediaType) {
+      this.rawMessages.set(id, msg);
+    }
+
     return {
-      id: msg.key.id || "",
+      id,
       chatId,
       chatName: msg.pushName || chatId.split("@")[0],
       from: msg.key.remoteJid || chatId,
@@ -334,7 +363,43 @@ export class WhatsAppConnector extends EventEmitter {
       body,
       timestamp: (msg.messageTimestamp as number) || 0,
       type: "chat",
+      mediaType,
+      mediaMimeType,
     };
+  }
+
+  /**
+   * Download media for a message, returns base64 string
+   */
+  async downloadMedia(messageId: string): Promise<string | null> {
+    const raw = this.rawMessages.get(messageId);
+    if (!raw || !raw.message) return null;
+
+    try {
+      const buffer = await downloadMediaMessage(raw, "buffer", {});
+      return Buffer.from(buffer as Buffer).toString("base64");
+    } catch (err) {
+      console.error(`Failed to download media for ${messageId}:`, err);
+      return null;
+    }
+  }
+
+  /**
+   * Download media for multiple messages in batch
+   */
+  async downloadMediaBatch(
+    messageIds: string[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<Map<string, string>> {
+    const results = new Map<string, string>();
+    for (let i = 0; i < messageIds.length; i++) {
+      onProgress?.(i + 1, messageIds.length);
+      const base64 = await this.downloadMedia(messageIds[i]);
+      if (base64) {
+        results.set(messageIds[i], base64);
+      }
+    }
+    return results;
   }
 
   /**
@@ -344,6 +409,7 @@ export class WhatsAppConnector extends EventEmitter {
     this.messages = [];
     this.chats.clear();
     this.contacts.clear();
+    this.rawMessages.clear();
     this.syncProgress = 0;
     this.syncDone = false;
     this.state = { status: "syncing" };

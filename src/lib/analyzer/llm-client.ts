@@ -143,6 +143,56 @@ export async function callLLM(
   };
 }
 
+export type ContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+/**
+ * Call an LLM with multimodal content (images)
+ */
+export async function callLLMWithMedia(
+  model: string,
+  systemPrompt: string,
+  content: ContentPart[]
+): Promise<LLMResponse> {
+  const client = getClient();
+  const modelInfo = AVAILABLE_MODELS.find((m) => m.id === model);
+
+  const start = Date.now();
+
+  const response = await client.chat.completions.create({
+    model,
+    temperature: 0.2,
+    response_format: { type: "json_object" },
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: content as any },
+    ],
+  });
+
+  const latencyMs = Date.now() - start;
+  const usage = response.usage;
+  const inputTokens = usage?.prompt_tokens || 0;
+  const outputTokens = usage?.completion_tokens || 0;
+
+  const estimatedCost = modelInfo
+    ? (inputTokens / 1000) * modelInfo.costPer1kInput +
+      (outputTokens / 1000) * modelInfo.costPer1kOutput
+    : 0;
+
+  return {
+    content: response.choices[0]?.message?.content || "",
+    model,
+    usage: {
+      inputTokens,
+      outputTokens,
+      totalTokens: inputTokens + outputTokens,
+    },
+    latencyMs,
+    estimatedCost,
+  };
+}
+
 /**
  * Call multiple models in parallel for comparison
  */
