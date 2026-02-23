@@ -1,6 +1,8 @@
 import { callLLM, callLLMComparison, callLLMWithMedia, type ContentPart, type LLMResponse } from "./llm-client";
 import type { WAMessage } from "./whatsapp";
 
+const URL_REGEX = /https?:\/\/[^\s<>"{}|\\^`\[\]]+/gi;
+
 export interface ExtractedQAItem {
   question: string;
   answer: string;
@@ -167,7 +169,7 @@ export async function analyzeConversations(
   messages: WAMessage[],
   model = "google/gemini-2.0-flash-001",
   onProgress?: (batch: number, total: number) => void,
-  options?: { includeMedia?: boolean }
+  options?: { includeMedia?: boolean; includeLinks?: boolean }
 ): Promise<{ result: AnalysisResult; stats: AnalysisRunStats }> {
   const batches = buildBatches(messages);
   const allResults: AnalysisResult[] = [];
@@ -203,6 +205,23 @@ export async function analyzeConversations(
   }
 
   let textResult = mergeResults(allResults);
+
+  // Link analysis (always on by default, can be disabled)
+  if (options?.includeLinks !== false) {
+    const linkResult = await analyzeLinks(messages, model, (phase) => {
+      onProgress?.(batches.length + 1, batches.length + 2);
+    });
+
+    if (linkResult.result.qaPairs?.length || linkResult.result.processes?.length) {
+      textResult.qaPairs.push(...(linkResult.result.qaPairs || []));
+      textResult.processes.push(...(linkResult.result.processes || []));
+    }
+
+    stats.totalInputTokens += linkResult.stats.inputTokens;
+    stats.totalOutputTokens += linkResult.stats.outputTokens;
+    stats.totalCost += linkResult.stats.cost;
+    stats.totalLatencyMs += linkResult.stats.latencyMs;
+  }
 
   // Media analysis if enabled
   if (options?.includeMedia) {
@@ -455,6 +474,233 @@ export async function analyzeMedia(
   }
 
   return { result: merged, stats };
+}
+
+const URL_ANALYSIS_PROMPT = `You are a business analyst AI. You are given URLs/links that were shared in WhatsApp conversations between a BUSINESS and their CUSTOMERS, along with fetched page content.
+
+Analyze the URLs and their content to understand:
+1. What products/services are being discussed?
+2. What customer questions or requests do these links answer?
+3. What business processes involve sharing these links?
+
+Common link types in business WhatsApp:
+- Product pages (customer asking about specific items)
+- Google Maps / Waze links (location/directions)
+- Instagram/Facebook posts (social proof, portfolio)
+- Payment links (invoices, checkout)
+- Booking/scheduling links
+- YouTube videos (tutorials, demos)
+- Price lists / catalogs
+- Order tracking links
+
+Return JSON:
+{
+  "qaPairs": [
+    {
+      "question": "generalized customer question this link answers",
+      "answer": "how the business uses this link to respond",
+      "category": "pricing|hours|services|policies|location|other",
+      "confidence": 0.0-1.0,
+      "sourceExamples": ["URL or description"]
+    }
+  ],
+  "processes": [
+    {
+      "name": "Process Name",
+      "description": "what process this link is part of",
+      "steps": ["step 1", "step 2"],
+      "triggerPhrases": ["phrases that lead to sharing this link"],
+      "category": "booking|cancellation|inquiry|order|support|other",
+      "confidence": 0.0-1.0,
+      "sourceExamples": ["URL or description"]
+    }
+  ],
+  "linkPatterns": [
+    {
+      "domain": "domain.com",
+      "purpose": "what this domain is used for",
+      "frequency": 1,
+      "sentBy": "business|customer|both"
+    }
+  ]
+}
+
+CRITICAL: Respond in the SAME LANGUAGE as the conversations. If the business operates in Hebrew, respond in Hebrew. Only JSON keys and enum values in English.`;
+
+interface LinkInfo {
+  url: string;
+  domain: string;
+  fromMe: boolean;
+  chatName: string;
+  context: string; // surrounding message text
+  pageTitle?: string;
+  pageContent?: string;
+}
+
+/**
+ * Extract URLs from messages and fetch their content
+ */
+async function extractLinks(messages: WAMessage[]): Promise<LinkInfo[]> {
+  const links: LinkInfo[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const msg of messages) {
+    const urls = msg.body.match(URL_REGEX);
+    if (!urls) continue;
+
+    for (const url of urls) {
+      // Normalize and dedupe
+      const cleanUrl = url.replace(/[.,;:!?)]+$/, ""); // strip trailing punctuation
+      if (seenUrls.has(cleanUrl)) continue;
+      seenUrls.add(cleanUrl);
+
+      let domain = "";
+      try {
+        domain = new URL(cleanUrl).hostname.replace(/^www\./, "");
+      } catch { continue; }
+
+      links.push({
+        url: cleanUrl,
+        domain,
+        fromMe: msg.fromMe,
+        chatName: msg.chatName,
+        context: msg.body,
+      });
+    }
+  }
+
+  return links;
+}
+
+/**
+ * Fetch page content for links (lightweight, with timeout)
+ */
+async function fetchLinkContent(links: LinkInfo[], maxLinks = 30): Promise<LinkInfo[]> {
+  const toFetch = links.slice(0, maxLinks);
+
+  await Promise.allSettled(
+    toFetch.map(async (link) => {
+      // Skip media/binary URLs
+      const skipDomains = ["wa.me", "api.whatsapp.com", "maps.google.com", "maps.app.goo.gl", "waze.com"];
+      if (skipDomains.some((d) => link.domain.includes(d))) {
+        // For maps, just note it's a location
+        if (link.domain.includes("map") || link.domain.includes("waze")) {
+          link.pageTitle = "Location/Map link";
+          link.pageContent = "Customer or business shared a location/directions link.";
+        }
+        return;
+      }
+
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+
+        const res = await fetch(link.url, {
+          signal: controller.signal,
+          headers: { "User-Agent": "Mozilla/5.0 (compatible; SMBAgentsBot/1.0)" },
+          redirect: "follow",
+        });
+        clearTimeout(timeout);
+
+        if (!res.ok) return;
+
+        const contentType = res.headers.get("content-type") || "";
+        if (!contentType.includes("text/html")) return;
+
+        const html = await res.text();
+
+        // Extract title
+        const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+        link.pageTitle = titleMatch?.[1]?.trim().slice(0, 200) || undefined;
+
+        // Extract meta description
+        const descMatch = html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']+)["']/i);
+        const ogDescMatch = html.match(/<meta[^>]*property=["']og:description["'][^>]*content=["']([^"']+)["']/i);
+        link.pageContent = (descMatch?.[1] || ogDescMatch?.[1] || "").trim().slice(0, 500) || undefined;
+      } catch {
+        // Timeout or fetch error — skip
+      }
+    })
+  );
+
+  return toFetch;
+}
+
+/**
+ * Analyze URLs/links found in conversations
+ */
+export async function analyzeLinks(
+  messages: WAMessage[],
+  model = "google/gemini-2.0-flash-001",
+  onProgress?: (phase: string) => void
+): Promise<{ result: Partial<AnalysisResult> & { linkPatterns?: Array<{ domain: string; purpose: string; frequency: number; sentBy: string }> }; stats: { linksFound: number; linksFetched: number; cost: number; inputTokens: number; outputTokens: number; latencyMs: number } }> {
+  const stats = { linksFound: 0, linksFetched: 0, cost: 0, inputTokens: 0, outputTokens: 0, latencyMs: 0 };
+
+  onProgress?.("extracting links");
+  const links = await extractLinks(messages);
+  stats.linksFound = links.length;
+
+  if (links.length === 0) {
+    return { result: { qaPairs: [], processes: [], linkPatterns: [] }, stats };
+  }
+
+  onProgress?.("fetching link content");
+  const enrichedLinks = await fetchLinkContent(links);
+  stats.linksFetched = enrichedLinks.filter((l) => l.pageTitle || l.pageContent).length;
+
+  // Group by domain for summary
+  const domainMap = new Map<string, { count: number; fromMe: number; fromCustomer: number; samples: string[] }>();
+  for (const link of links) {
+    const existing = domainMap.get(link.domain) || { count: 0, fromMe: 0, fromCustomer: 0, samples: [] };
+    existing.count++;
+    if (link.fromMe) existing.fromMe++;
+    else existing.fromCustomer++;
+    if (existing.samples.length < 3) existing.samples.push(link.url);
+    domainMap.set(link.domain, existing);
+  }
+
+  // Build prompt with link data
+  const linkDescriptions = enrichedLinks.map((link) => {
+    const sender = link.fromMe ? "BUSINESS" : "CUSTOMER";
+    let desc = `- ${link.url} (sent by ${sender} in "${link.chatName}")`;
+    if (link.pageTitle) desc += `\n  Title: ${link.pageTitle}`;
+    if (link.pageContent) desc += `\n  Description: ${link.pageContent}`;
+    if (link.context !== link.url) desc += `\n  Message context: "${link.context.slice(0, 200)}"`;
+    return desc;
+  }).join("\n\n");
+
+  const domainSummary = Array.from(domainMap.entries())
+    .sort((a, b) => b[1].count - a[1].count)
+    .map(([domain, info]) => `${domain}: ${info.count}x (business: ${info.fromMe}, customer: ${info.fromCustomer})`)
+    .join("\n");
+
+  onProgress?.("analyzing links");
+
+  try {
+    const response = await callLLM(
+      model,
+      URL_ANALYSIS_PROMPT,
+      `Analyze these ${links.length} URLs shared in business WhatsApp conversations:\n\nDomain summary:\n${domainSummary}\n\nDetailed links:\n${linkDescriptions}`
+    );
+
+    stats.inputTokens = response.usage.inputTokens;
+    stats.outputTokens = response.usage.outputTokens;
+    stats.cost = response.estimatedCost;
+    stats.latencyMs = response.latencyMs;
+
+    const parsed = JSON.parse(response.content);
+    return {
+      result: {
+        qaPairs: parsed.qaPairs || [],
+        processes: parsed.processes || [],
+        linkPatterns: parsed.linkPatterns || [],
+      },
+      stats,
+    };
+  } catch (err) {
+    console.error("Link analysis failed:", err);
+    return { result: { qaPairs: [], processes: [], linkPatterns: [] }, stats };
+  }
 }
 
 /**

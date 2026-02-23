@@ -1,6 +1,6 @@
 export { WhatsAppConnector } from "./whatsapp";
 export type { WAMessage, WAChat, ConnectionState } from "./whatsapp";
-export { analyzeConversations, analyzeConversationsComparison, analyzeMedia } from "./extractor";
+export { analyzeConversations, analyzeConversationsComparison, analyzeMedia, analyzeLinks } from "./extractor";
 export type {
   AnalysisResult,
   ExtractedQAItem,
